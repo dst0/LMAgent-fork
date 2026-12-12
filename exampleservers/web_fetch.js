@@ -118,120 +118,199 @@ function decompress(buffer, encoding) {
 // HTML → MARKDOWN  (smart article extraction + markdown output)
 // ═══════════════════════════════════════════════════════════════════════════
 
+// ── HTML parsing ────────────────────────────────────────────────────────────
+// A small tokenizer + tree builder instead of regex tag filtering. Regexes cannot
+// reliably handle malformed or nested markup (e.g. "<scr<script>ipt>", "</script >",
+// unterminated comments); a single forward pass over the input can, and is linear.
+
+const VOID_TAGS  = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const RAW_TEXT   = new Set(['script', 'style']);
+const SKIP_TAGS  = new Set(['head', 'script', 'style', 'nav', 'header', 'footer', 'aside', 'form', 'noscript', 'template']);
+const BLOCK_END  = new Set(['p', 'div', 'section', 'article', 'blockquote', 'tr', 'dd', 'dt', 'figure', 'figcaption']);
+
+const MAX_DEPTH  = 200;   // deeper nesting is flattened so tree walks cannot overflow the stack
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+// Single pass: decoding "&amp;lt;" yields "&lt;" (not "<"), i.e. no double unescaping.
+function decodeHtmlEntities(str) {
+    return String(str || '').replace(/&(#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});/g, (_, e) => {
+        if (e[0] === '#') {
+            const cp = (e[1] === 'x' || e[1] === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+            return (cp > 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) ? String.fromCodePoint(cp) : ' ';
+        }
+        return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, e.toLowerCase()) ? NAMED_ENTITIES[e.toLowerCase()] : ' ';
+    });
+}
+
+const isSpace = (c) => c === ' ' || c === '\n' || c === '\t' || c === '\r' || c === '\f';
+const isAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+
+function parseHtml(html) {
+    const src  = String(html || '');
+    const n    = src.length;
+    const root = { tag: '#root', attrs: {}, children: [] };
+    const stack = [root];
+    const top = () => stack[stack.length - 1];
+    const addText = (t) => { if (t) top().children.push({ text: decodeHtmlEntities(t) }); };
+    let i = 0;
+
+    while (i < n) {
+        const lt = src.indexOf('<', i);
+        if (lt === -1) { addText(src.slice(i)); break; }
+        if (lt > i) addText(src.slice(i, lt));
+        i = lt;
+        const next = src[i + 1];
+
+        if (src.startsWith('<!--', i)) {                       // comment (unterminated: swallow the rest)
+            const end = src.indexOf('-->', i + 4);
+            i = end === -1 ? n : end + 3;
+        } else if (next === '!' || next === '?') {             // doctype / processing instruction
+            const end = src.indexOf('>', i + 2);
+            i = end === -1 ? n : end + 1;
+        } else if (next === '/' && isAlpha(src[i + 2] || '')) { // closing tag
+            let j = i + 2;
+            while (j < n && !isSpace(src[j]) && src[j] !== '>' && src[j] !== '/') j++;
+            const name = src.slice(i + 2, j).toLowerCase();
+            const end  = src.indexOf('>', j);
+            i = end === -1 ? n : end + 1;
+            for (let k = stack.length - 1; k > 0; k--) {
+                if (stack[k].tag === name) { stack.length = k; break; }
+            }
+        } else if (isAlpha(next || '')) {                      // opening tag
+            let j = i + 1;
+            while (j < n && !isSpace(src[j]) && src[j] !== '>' && src[j] !== '/') j++;
+            const name  = src.slice(i + 1, j).toLowerCase();
+            const attrs = {};
+            let selfClose = false;
+            while (j < n && src[j] !== '>') {
+                if (isSpace(src[j])) { j++; continue; }
+                if (src[j] === '/') { selfClose = src[j + 1] === '>'; j++; continue; }
+                let k = j;
+                while (k < n && !isSpace(src[k]) && src[k] !== '=' && src[k] !== '>' && src[k] !== '/') k++;
+                const an = src.slice(j, k).toLowerCase();
+                j = k;
+                while (j < n && isSpace(src[j])) j++;
+                let av = '';
+                if (src[j] === '=') {
+                    j++;
+                    while (j < n && isSpace(src[j])) j++;
+                    if (src[j] === '"' || src[j] === "'") {
+                        const q = src[j];
+                        const e = src.indexOf(q, j + 1);
+                        av = src.slice(j + 1, e === -1 ? n : e);
+                        j = e === -1 ? n : e + 1;
+                    } else {
+                        k = j;
+                        while (k < n && !isSpace(src[k]) && src[k] !== '>') k++;
+                        av = src.slice(j, k);
+                        j = k;
+                    }
+                }
+                if (an && !Object.prototype.hasOwnProperty.call(attrs, an)) attrs[an] = decodeHtmlEntities(av);
+            }
+            i = j < n ? j + 1 : n;
+            const node = { tag: name, attrs, children: [] };
+            top().children.push(node);
+            if (RAW_TEXT.has(name) && !selfClose) {
+                // Raw text: skip to the matching end tag (case-insensitive, "</script >" etc. allowed).
+                const closeRe = new RegExp('</' + name + '(?=[\\s/>]|$)', 'gi');
+                closeRe.lastIndex = i;
+                const m = closeRe.exec(src);
+                if (!m) { i = n; } else {
+                    const end = src.indexOf('>', m.index);
+                    i = end === -1 ? n : end + 1;
+                }
+            } else if (!VOID_TAGS.has(name) && !selfClose && stack.length < MAX_DEPTH) {
+                stack.push(node);
+            }
+        } else {                                               // a literal "<"
+            addText('<');
+            i += 1;
+        }
+    }
+    return root;
+}
+
+function textContent(node) {
+    if (node.text !== undefined) return node.text;
+    if (SKIP_TAGS.has(node.tag) && node.tag !== 'head') return '';
+    let out = '';
+    for (const c of node.children) out += textContent(c);
+    return out;
+}
+
+function findAll(node, pred, acc = []) {
+    for (const c of node.children || []) {
+        if (c.tag) { if (pred(c)) acc.push(c); findAll(c, pred, acc); }
+    }
+    return acc;
+}
+
 function extractMeta(html) {
-    const title    = (html.match(/<title[^>]*>([^<]*)<\/title>/i) || [])[1] || '';
-    const desc     = (html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i) ||
-                      html.match(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']description["']/i) || [])[1] || '';
-    const ogTitle  = (html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']*)["']/i) ||
-                      html.match(/<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:title["']/i) || [])[1] || '';
-    const ogDesc   = (html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']*)["']/i) ||
-                      html.match(/<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:description["']/i) || [])[1] || '';
+    const tree  = parseHtml(html);
+    const title = findAll(tree, (e) => e.tag === 'title')[0];
+    const metas = findAll(tree, (e) => e.tag === 'meta');
+    const byKey = (attr, val) => (metas.find((m) => (m.attrs[attr] || '').toLowerCase() === val && m.attrs.content !== undefined) || { attrs: {} }).attrs.content || '';
     return {
-        title: decodeHtmlEntities(ogTitle || title),
-        description: decodeHtmlEntities(ogDesc || desc),
+        title:       (byKey('property', 'og:title') || (title ? textContent(title) : '')),
+        description: (byKey('property', 'og:description') || byKey('name', 'description')),
     };
 }
 
-function decodeHtmlEntities(str) {
-    return str
-        .replace(/&amp;/g,  '&')
-        .replace(/&lt;/g,   '<')
-        .replace(/&gt;/g,   '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g,  "'")
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-        .replace(/&[a-z]+;/g, ' ');
+// Readability-style: score each block and pick main content
+function extractMainContent(tree) {
+    const hint = /article|content|main|post|story|text|body/i;
+    const groups = [
+        (e) => e.tag === 'article',
+        (e) => e.tag === 'main',
+        (e) => e.tag === 'div' && (hint.test(e.attrs.class || '') || hint.test(e.attrs.id || '')),
+    ];
+    let best = null, bestLen = 0;
+    for (const pred of groups) {
+        for (const el of findAll(tree, pred)) {
+            const len = renderMarkdown(el).length;
+            if (len > bestLen) { best = el; bestLen = len; }
+        }
+        if (bestLen > 500) break;
+    }
+    return bestLen > 200 ? best : tree;
 }
 
-// Readability-style: score each block and pick main content
-function extractMainContent(html) {
-    // Remove obviously non-content areas first
-    html = html
-        .replace(/<head[\s\S]*?<\/head>/gi, '')
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<nav[\s\S]*?<\/nav>/gi, '')
-        .replace(/<header[\s\S]*?<\/header>/gi, '')
-        .replace(/<footer[\s\S]*?<\/footer>/gi, '')
-        .replace(/<aside[\s\S]*?<\/aside>/gi, '')
-        .replace(/<form[\s\S]*?<\/form>/gi, '')
-        .replace(/<!--[\s\S]*?-->/g, '');
+function renderMarkdown(node) {
+    if (node.text !== undefined) return node.text;
+    const tag = node.tag;
+    if (SKIP_TAGS.has(tag)) return '';
+    const kids  = () => node.children.map(renderMarkdown).join('');
+    const plain = () => textContent(node);
 
-    // Try to find main/article content container
-    const mainPatterns = [
-        /<article[^>]*>([\s\S]*?)<\/article>/gi,
-        /<main[^>]*>([\s\S]*?)<\/main>/gi,
-        /<div[^>]*(?:class|id)=["'][^"']*(?:article|content|main|post|story|text|body)[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi,
-    ];
-
-    let best = '';
-    for (const pattern of mainPatterns) {
-        let m;
-        pattern.lastIndex = 0;
-        while ((m = pattern.exec(html)) !== null) {
-            if (m[1].length > best.length) best = m[1];
+    const h = /^h([1-6])$/.exec(tag);
+    if (h)                              return `\n${'#'.repeat(Number(h[1]))} ${plain().trim()}\n`;
+    if (tag === 'strong' || tag === 'b') return `**${plain()}**`;
+    if (tag === 'em' || tag === 'i')     return `_${plain()}_`;
+    if (tag === 'a') {
+        const href = node.attrs.href || '';
+        const t = plain().trim();
+        if (!t) return '';
+        if (href && href[0] !== '#' && (/^https?:/i.test(href) || href[0] === '/') && !/^\s*(javascript|data|vbscript):/i.test(href)) {
+            return `[${t}](${href})`;
         }
-        if (best.length > 500) break;
+        return t;
     }
-
-    return best.length > 200 ? best : html;
+    if (tag === 'img')        return node.attrs.alt ? `[Image: ${node.attrs.alt}]` : '';
+    if (tag === 'li')         return `- ${plain().trim()}\n`;
+    if (tag === 'ul' || tag === 'ol') return kids() + '\n';
+    if (tag === 'br')         return '\n';
+    if (tag === 'hr')         return '\n---\n';
+    if (tag === 'code')       return `\`${plain()}\``;
+    if (tag === 'pre')        return `\n\`\`\`\n${plain()}\n\`\`\`\n`;
+    if (tag === 'blockquote') return plain().trim().split('\n').map((l) => `> ${l}`).join('\n') + '\n\n';
+    if (BLOCK_END.has(tag))   return kids() + '\n\n';
+    return kids();
 }
 
 function htmlToMarkdown(html) {
-    // Extract main content first
-    const main = extractMainContent(html);
-
-    return main
-        // Headings → Markdown
-        .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, (_, t) => `\n# ${stripTags(t).trim()}\n`)
-        .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, (_, t) => `\n## ${stripTags(t).trim()}\n`)
-        .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, (_, t) => `\n### ${stripTags(t).trim()}\n`)
-        .replace(/<h4[^>]*>([\s\S]*?)<\/h4>/gi, (_, t) => `\n#### ${stripTags(t).trim()}\n`)
-        .replace(/<h5[^>]*>([\s\S]*?)<\/h5>/gi, (_, t) => `\n##### ${stripTags(t).trim()}\n`)
-        .replace(/<h6[^>]*>([\s\S]*?)<\/h6>/gi, (_, t) => `\n###### ${stripTags(t).trim()}\n`)
-        // Bold/italic
-        .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/(strong|b)>/gi, (_, _t, c) => `**${stripTags(c)}**`)
-        .replace(/<(em|i)[^>]*>([\s\S]*?)<\/(em|i)>/gi, (_, _t, c) => `_${stripTags(c)}_`)
-        // Links
-        .replace(/<a[^>]+href=["']([^"'#][^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi,
-            (_, href, text) => {
-                const t = stripTags(text).trim();
-                if (!t) return '';
-                // Only include external/meaningful links
-                if (href.startsWith('http') || href.startsWith('/')) {
-                    return `[${t}](${href})`;
-                }
-                return t;
-            })
-        // Images — show alt text
-        .replace(/<img[^>]+alt=["']([^"']+)["'][^>]*>/gi, (_, alt) => `[Image: ${alt}]`)
-        .replace(/<img[^>]*>/gi, '')
-        // Lists
-        .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_, c) => `- ${stripTags(c).trim()}\n`)
-        .replace(/<\/(ul|ol)>/gi, '\n')
-        // Paragraphs and blocks → newlines
-        .replace(/<\/(p|div|section|article|blockquote|tr|dd|dt|figure|figcaption)>/gi, '\n\n')
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<hr\s*\/?>/gi, '\n---\n')
-        // Code
-        .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, c) => `\`${stripTags(c)}\``)
-        .replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, (_, c) => `\n\`\`\`\n${stripTags(c)}\n\`\`\`\n`)
-        // Blockquote
-        .replace(/<blockquote[^>]*>([\s\S]*?)<\/blockquote>/gi,
-            (_, c) => stripTags(c).trim().split('\n').map(l => `> ${l}`).join('\n') + '\n')
-        // Strip remaining tags
-        .replace(/<[^>]+>/g, '')
-        // Decode entities
-        .replace(/&amp;/g,  '&')
-        .replace(/&lt;/g,   '<')
-        .replace(/&gt;/g,   '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g,  "'")
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-        .replace(/&[a-z]+;/g, ' ')
-        // Clean up whitespace
+    const tree = parseHtml(html);
+    return renderMarkdown(extractMainContent(tree))
         .replace(/[ \t]+/g, ' ')
         .replace(/\n[ \t]+/g, '\n')
         .replace(/\n{4,}/g, '\n\n\n')
@@ -239,10 +318,7 @@ function htmlToMarkdown(html) {
 }
 
 function stripTags(html) {
-    return (html || '')
-        .replace(/<[^>]+>/g, '')
-        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+    return textContent(parseHtml(html));
 }
 
 function scoreContent(text) {
@@ -1033,4 +1109,8 @@ async function main() {
     process.on('unhandledRejection', (reason) => logErr('Unhandled rejection: ' + reason));
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = { parseHtml, htmlToMarkdown, extractMeta, stripTags, decodeHtmlEntities };

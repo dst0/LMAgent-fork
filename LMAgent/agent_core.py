@@ -64,6 +64,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from web_safety import session_file
+
 try:
     import requests
 except ImportError:
@@ -660,8 +662,8 @@ def close_shell_session() -> None:
 class _JsonStore:
     """Minimal atomic JSON persistence used by all manager classes."""
 
-    def __init__(self, path: Path) -> None:
-        self._path = path
+    def __init__(self, path) -> None:
+        self._path = Path(path)
 
     def load(self) -> Optional[Dict[str, Any]]:
         if not self._path.exists():
@@ -800,21 +802,18 @@ class Safety:
                       must_exist: bool = False) -> Tuple[bool, str, Path]:
         """OPT-4: resolved_ws comes from the cached Config.resolved_workspace()."""
         try:
-            p        = Path(path)
-            resolved = ((workspace / path) if not p.is_absolute()
-                        else p.expanduser()).resolve()
-            if must_exist and not resolved.exists():
-                return False, f"Path does not exist: {path}", resolved
+            expanded = os.path.expanduser(path)
+            full = os.path.realpath(os.path.join(str(workspace), expanded))
             if Config.REQUIRE_WORKSPACE:
                 # OPT-4: use cached resolved path
-                resolved_ws = Config.resolved_workspace()
-                try:
-                    resolved.relative_to(resolved_ws)
-                except ValueError:
-                    return False, f"Path outside workspace: {path}", resolved
-            if any(s.lower() in str(resolved).lower() for s in Safety._SENSITIVE):
-                return False, f"Access denied: {path}", resolved
-            return True, "", resolved
+                resolved_ws = os.path.realpath(str(Config.resolved_workspace()))
+                if not (full == resolved_ws or full.startswith(resolved_ws + os.sep)):
+                    return False, f"Path outside workspace: {path}", Path(full)
+            if must_exist and not os.path.exists(full):
+                return False, f"Path does not exist: {path}", Path(full)
+            if any(s.lower() in full.lower() for s in Safety._SENSITIVE):
+                return False, f"Access denied: {path}", Path(full)
+            return True, "", Path(full)
         except Exception as e:
             return False, f"Invalid path: {e}", Path(path)
 
@@ -895,7 +894,7 @@ _TODO_ICONS = {"pending": "⏳", "in_progress": "🔄", "completed": "✅", "blo
 
 class TodoManager:
     def __init__(self, workspace: Path, session_id: str):
-        self._store   = _JsonStore(workspace / ".lmagent" / "todos" / f"{session_id}.json")
+        self._store   = _JsonStore(session_file(workspace / ".lmagent" / "todos", session_id, ".json"))
         self.todos:    List[TodoItem] = []
         self._next_id = 1
         self._load()
@@ -1008,7 +1007,7 @@ _PLAN_ICONS = {"pending": "⏳", "in_progress": "🔄", "completed": "✅", "ski
 
 class PlanManager:
     def __init__(self, workspace: Path, session_id: str):
-        self._store = _JsonStore(workspace / ".lmagent" / "plans" / f"{session_id}.json")
+        self._store = _JsonStore(session_file(workspace / ".lmagent" / "plans", session_id, ".json"))
         self.plan:             Optional[Dict[str, Any]] = None
         self.current_step_id:  Optional[str]            = None
         self._load()
@@ -1226,7 +1225,7 @@ class StateManager:
         self._dir.mkdir(parents=True, exist_ok=True)
 
     def _store(self, session_id: str) -> _JsonStore:
-        return _JsonStore(self._dir / f"{session_id}_state.json")
+        return _JsonStore(session_file(self._dir, session_id, "_state.json"))
 
     def save(self, session_id: str, state: AgentState) -> None:
         self._store(session_id).save(state.to_dict())
@@ -1283,7 +1282,7 @@ class SessionManager:
         self._dir.mkdir(parents=True, exist_ok=True)
 
     def _store(self, sid: str) -> _JsonStore:
-        return _JsonStore(self._dir / f"{sid}.json")
+        return _JsonStore(session_file(self._dir, sid, ".json"))
 
     def create(self, task: str, parent_session: Optional[str] = None) -> str:
         sid = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
@@ -1301,7 +1300,7 @@ class SessionManager:
         return (data["messages"], data["metadata"]) if data else None
 
     def _todo_summary(self, sid: str) -> Optional[Dict[str, Any]]:
-        data = _JsonStore(self._workspace / ".lmagent" / "todos" / f"{sid}.json").load()
+        data = _JsonStore(session_file(self._workspace / ".lmagent" / "todos", sid, ".json")).load()
         if not data:
             return None
         todos = data.get("todos", [])
@@ -1330,7 +1329,7 @@ class SessionManager:
         }
 
     def _plan_summary(self, sid: str) -> Optional[Dict[str, Any]]:
-        data = _JsonStore(self._workspace / ".lmagent" / "plans" / f"{sid}.json").load()
+        data = _JsonStore(session_file(self._workspace / ".lmagent" / "plans", sid, ".json")).load()
         if not data:
             return None
         plan = data.get("plan") or {}
@@ -1358,7 +1357,7 @@ class SessionManager:
         }
 
     def _task_summary(self, sid: str) -> Optional[Dict[str, Any]]:
-        data = _JsonStore(self._workspace / ".lmagent" / "state" / f"{sid}_task.json").load()
+        data = _JsonStore(session_file(self._workspace / ".lmagent" / "state", sid, "_task.json")).load()
         if not data:
             return None
         total = int(data.get("total_count", 0))
@@ -1562,7 +1561,7 @@ class TaskState:
 
 class TaskStateManager:
     def __init__(self, workspace: Path, session_id: str):
-        self._store = _JsonStore(workspace / ".lmagent" / "state" / f"{session_id}_task.json")
+        self._store = _JsonStore(session_file(workspace / ".lmagent" / "state", session_id, "_task.json"))
         self.current_state: Optional[TaskState] = None
 
     def checkpoint(self, state: TaskState) -> None:

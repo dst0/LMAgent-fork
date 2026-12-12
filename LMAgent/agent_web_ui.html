@@ -849,7 +849,8 @@ header{
   <iframe id="hp-iframe" allowfullscreen></iframe>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/4.3.0/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/4.3.0/marked.min.js" integrity="sha384-QsSpx6a0USazT7nK7w8qXDgpSAPhFsb2XtpoLFQ5+X2yFN6hvCKnwEzN8M5FWaJb" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.5.1/purify.min.js" integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
 <script>
 'use strict';
 
@@ -1500,7 +1501,7 @@ const Messages = (function(){
     pane().appendChild(d);
     if(keepProgress) pane().appendChild(progress);
     var body = d.querySelector('.msg-body');
-    if(html){ if(asHtml) body.innerHTML = html; else body.textContent = html; }
+    if(html){ if(asHtml) body.innerHTML = DOMPurify.sanitize(html, {ADD_ATTR: ['target']}); else body.textContent = html; }
     Scroll.maybe(); return body;
   }
   function sys(text, variant){
