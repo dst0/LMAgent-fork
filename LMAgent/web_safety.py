@@ -21,8 +21,10 @@ def resolve_within(root, user_path: str) -> Optional[str]:
         return None
     base = os.path.realpath(str(root))
     full = os.path.realpath(os.path.join(base, user_path))
-    if full == base or full.startswith(base + os.sep):
+    if full.startswith(base + os.sep):
         return full
+    if full == base:
+        return base
     return None
 
 
