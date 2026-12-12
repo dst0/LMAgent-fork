@@ -49,6 +49,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, request
+from web_safety import log_exception, resolve_within
 from session_inspect import (
     build_readable_history,
     build_versioned_status_payload,
@@ -673,13 +674,19 @@ def _eventlog_load(session_id: str) -> list:
 # =============================================================================
 
 def _validate_ft_path(path: str):
-    """Validate a workspace-relative path; returns (ok, err, resolved_path)."""
+    """Validate a workspace-relative path; returns (ok, err, resolved_path).
+
+    Always confined to WORKSPACE (independent of Config.REQUIRE_WORKSPACE, which only
+    governs the agent's own tools). Error texts are fixed strings.
+    """
     if not path or path in (".", ""):
         return True, "", WORKSPACE
-    ok, err, fp = Safety.validate_path(WORKSPACE, path)
-    if not ok:
-        return False, err, WORKSPACE
-    return True, "", fp
+    full = resolve_within(WORKSPACE, path)
+    if full is None:
+        return False, "path outside workspace", WORKSPACE
+    if any(m.lower() in full.lower() for m in Safety._SENSITIVE):
+        return False, "access denied", WORKSPACE
+    return True, "", Path(full)
 
 
 # =============================================================================
@@ -1284,7 +1291,8 @@ def _execute_agent(message, session_id, request_id, stop_ev,
 
     except Exception as e:
         flush_thinking()
-        _broadcast(("error", str(e)))
+        log_exception("agent run", e)
+        _broadcast(("error", "internal error"))
         with _session_lock:
             _active_session_id = None
         _set_agent_state("idle")
@@ -1472,7 +1480,8 @@ def slash_command():
                 else:
                     output = "No active plan for this session."
             except Exception as e:
-                output = f"Could not load plan: {e}"
+                log_exception("/command plan", e)
+                output = "Could not load plan."
 
     elif cmd_name == "/todo":
         if not session_id:
@@ -1502,7 +1511,8 @@ def slash_command():
                 else:
                     output = "No todos for this session."
             except Exception as e:
-                output = f"Could not load todos: {e}"
+                log_exception("/command todos", e)
+                output = "Could not load todos."
 
     elif cmd_name == "/mode":
         if cmd_arg in ("manual", "normal", "auto"):
@@ -1703,14 +1713,14 @@ def upload():
     name = f.filename or "upload"
     ext  = Path(name).suffix.lower()
     if ext not in _UPLOAD_EXTS:
-        return jsonify({"error": f"unsupported extension: {ext}"}), 400
+        return jsonify({"error": "unsupported extension"}), 400
 
     safe_name = re.sub(r"[^\w.\-]", "_", Path(name).stem) + ext
     dest      = WORKSPACE / safe_name
     counter   = 0
     while dest.exists():
         counter += 1
-        dest = WORKSPACE / f"{Path(name).stem}_{counter}{ext}"
+        dest = WORKSPACE / f"{Path(safe_name).stem}_{counter}{ext}"
 
     if _PIL_AVAILABLE:
         try:
@@ -1722,7 +1732,8 @@ def upload():
                 img.thumbnail((2048, 2048), _PIL_Image.LANCZOS)
             img.save(str(dest))
         except Exception as e:
-            return jsonify({"error": f"invalid image: {e}"}), 400
+            log_exception("/upload image", e)
+            return jsonify({"error": "invalid image"}), 400
     else:
         f.save(str(dest))
 
@@ -1774,7 +1785,8 @@ def filetree():
                 continue
         return jsonify({"entries": entries})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        log_exception(request.path, e)
+        return jsonify({"error": "internal error"}), 500
 
 
 @app.route("/fileread")
@@ -1799,7 +1811,8 @@ def fileread():
             "size":      len(raw),
         })
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        log_exception(request.path, e)
+        return jsonify({"error": "internal error"}), 500
 
 
 @app.route("/workspace/mtime")
@@ -1814,7 +1827,15 @@ def workspace_mtime():
         )
         return jsonify({"mtime": mtime})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        log_exception(request.path, e)
+        return jsonify({"error": "internal error"}), 500
+
+
+def _hardened(resp):
+    """Workspace files may be agent- or attacker-authored: never let them run with the UI's origin."""
+    resp.headers["Content-Security-Policy"] = "sandbox allow-scripts allow-forms allow-popups allow-modals"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 
 @app.route("/serve/<path:rel_path>")
@@ -1841,7 +1862,7 @@ def serve_file(rel_path: str):
             html = _SRC_HREF_RE.sub(
                 lambda m: _rewrite_html_asset(m, base_dir, token), html
             )
-            return Response(html.encode("utf-8"), mimetype="text/html")
+            return _hardened(Response(html.encode("utf-8"), mimetype="text/html"))
 
         if mime == "text/css":
             css      = raw.decode("utf-8", errors="replace")
@@ -1851,14 +1872,15 @@ def serve_file(rel_path: str):
             css = _CSS_URL_RE.sub(
                 lambda m: _rewrite_css_asset(m, base_dir, token), css
             )
-            return Response(css.encode("utf-8"), mimetype="text/css")
+            return _hardened(Response(css.encode("utf-8"), mimetype="text/css"))
 
-        return Response(raw, mimetype=mime)
+        return _hardened(Response(raw, mimetype=mime))
 
     except PermissionError:
         return Response("Permission denied", status=403, mimetype="text/plain")
     except Exception as exc:
-        return Response(f"Error: {exc}", status=500, mimetype="text/plain")
+        log_exception("/serve", exc)
+        return Response("Internal error", status=500, mimetype="text/plain")
 
 
 @app.route("/tools")

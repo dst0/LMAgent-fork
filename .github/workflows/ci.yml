@@ -24,6 +24,8 @@ jobs:
           python -m pip install -r requirements.lock pytest
       - name: Tests
         run: python -m pytest -q tests
+      - name: web_fetch server tests (Node)
+        run: node --test tests/web_fetch.test.js
       - name: Lock is consistent with requirements.txt
         run: |
           python -m pip install uv
